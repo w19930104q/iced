@@ -18,6 +18,7 @@ pub enum Memory {
         entry: atlas::Entry,
         bind_group: Option<Arc<wgpu::BindGroup>>,
         allocation: Option<Weak<image::Memory>>,
+        render_key: Option<RenderKey>,
     },
     Error(image::Error),
 }
@@ -50,6 +51,42 @@ impl Memory {
     }
 }
 
+/// A composite key that binds the image identity, layout size, and
+/// rendering parameters together so that changes in display size,
+/// filter method, or opacity immediately invalidate the cached entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenderKey {
+    /// The image handle id.
+    pub id: image::Id,
+    /// The filter method.
+    pub filter_method: image::FilterMethod,
+    /// Quantized opacity (bits representation).
+    pub opacity: u32,
+    /// Quantized display width (bits representation).
+    pub bounds_width: u32,
+    /// Quantized display height (bits representation).
+    pub bounds_height: u32,
+}
+
+impl RenderKey {
+    /// Creates a new [`RenderKey`] from the given parameters.
+    pub fn new(
+        id: image::Id,
+        filter_method: image::FilterMethod,
+        opacity: f32,
+        bounds_width: f32,
+        bounds_height: f32,
+    ) -> Self {
+        Self {
+            id,
+            filter_method,
+            opacity: opacity.to_bits(),
+            bounds_width: bounds_width.to_bits(),
+            bounds_height: bounds_height.to_bits(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Cache {
     map: FxHashMap<image::Id, Memory>,
@@ -73,6 +110,33 @@ impl Cache {
 
     pub fn contains(&self, handle: &image::Handle) -> bool {
         self.map.contains_key(&handle.id())
+    }
+
+    /// Check whether the cached entry for `handle` matches `render_key`.
+    /// Returns `true` when the cached entry is current; `false` when
+    /// the render parameters have changed and the entry is stale.
+    pub fn matches_render_key(
+        &self,
+        handle: &image::Handle,
+        render_key: &RenderKey,
+    ) -> bool {
+        match self.map.get(&handle.id()) {
+            Some(Memory::Device {
+                render_key: cached_key,
+                ..
+            }) => cached_key.as_ref() == Some(render_key),
+            _ => false,
+        }
+    }
+
+    /// Invalidate the cached entry for the given handle so that it
+    /// will be re-uploaded with the current render parameters.
+    pub fn invalidate(&mut self, handle: &image::Handle, atlas: &mut Atlas) {
+        if let Some(memory) = self.map.remove(&handle.id()) {
+            if let Memory::Device { entry, .. } = memory {
+                atlas.remove(&entry);
+            }
+        }
     }
 
     pub fn trim(&mut self, atlas: &mut Atlas, on_drop: impl Fn(Arc<wgpu::BindGroup>)) {

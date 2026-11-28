@@ -136,6 +136,7 @@ impl Cache {
                 self.raster.cache.insert(
                     handle,
                     Memory::Device {
+                        render_key: None,
                         entry,
                         bind_group: None,
                         allocation: Some(allocation.downgrade()),
@@ -194,10 +195,20 @@ impl Cache {
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         handle: &core::image::Handle,
+        render_key: &crate::image::raster::RenderKey,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
         use crate::image::raster::Memory;
 
         self.receive();
+
+        // If the cached entry exists but was created with a different
+        // render key (layout size, filter method, or opacity changed),
+        // invalidate it so a fresh atlas upload happens.
+        if self.raster.cache.contains(handle)
+            && !self.raster.cache.matches_render_key(handle, render_key)
+        {
+            self.raster.cache.invalidate(handle, &mut self.atlas);
+        }
 
         let memory = load_image(
             &mut self.raster.cache,
@@ -212,6 +223,12 @@ impl Cache {
             entry, bind_group, ..
         } = memory
         {
+            // Stamp the current render key on the existing device entry
+            // so future frames can detect parameter changes.
+            if let Memory::Device { render_key: ref mut key, .. } = memory {
+                *key = Some(*render_key);
+            }
+
             return Some((
                 entry,
                 bind_group.as_ref().unwrap_or(self.atlas.bind_group()),
@@ -232,6 +249,7 @@ impl Cache {
                 entry,
                 bind_group: None,
                 allocation: None,
+                render_key: Some(*render_key),
             };
 
             if let Memory::Device { entry, .. } = memory {
@@ -311,6 +329,7 @@ impl Cache {
                     self.raster.cache.insert(
                         &handle,
                         Memory::Device {
+                            render_key: None,
                             entry,
                             bind_group: Some(bind_group),
                             allocation,

@@ -5,7 +5,6 @@ use crate::graphics;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use std::cell::RefCell;
-use std::collections::hash_map;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -22,24 +21,24 @@ impl Pipeline {
 
     pub fn load(&self, handle: &raster::Handle) -> Result<raster::Allocation, raster::Error> {
         let mut cache = self.cache.borrow_mut();
-        let image = cache.allocate(handle)?;
+        let pixmap = cache.load_pixmap(handle)?;
 
         #[allow(unsafe_code)]
         Ok(unsafe {
             raster::allocate(
                 handle,
-                Size::new(u32::from(image.width()), u32::from(image.height())),
+                Size::new(u32::from(pixmap.width()), u32::from(pixmap.height())),
             )
         })
     }
 
     pub fn dimensions(&self, handle: &raster::Handle) -> Option<Size<u32>> {
         let mut cache = self.cache.borrow_mut();
-        let image = cache.allocate(handle).ok()?;
+        let pixmap = cache.load_pixmap(handle).ok()?;
 
         Some(Size::new(
-            u32::from(image.width()),
-            u32::from(image.height()),
+            u32::from(pixmap.width()),
+            u32::from(pixmap.height()),
         ))
     }
 
@@ -50,9 +49,15 @@ impl Pipeline {
         renderer: &mut vello_cpu::RenderContext,
         scale_factor: f32,
     ) {
-        let mut cache = self.cache.borrow_mut();
+        let render_key = RenderKey::new(
+            image.handle.id(),
+            image.filter_method,
+            image.opacity,
+            bounds.width,
+            bounds.height,
+        );
 
-        let Ok(pixmap) = cache.allocate(&image.handle) else {
+        let Ok(pixmap) = self.cache.borrow_mut().lookup(&image.handle, render_key) else {
             return;
         };
 
@@ -108,75 +113,139 @@ impl Pipeline {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RenderKey {
+    id: raster::Id,
+    filter_method: raster::FilterMethod,
+    opacity: u32,
+    bounds_width: u32,
+    bounds_height: u32,
+}
+
+impl RenderKey {
+    fn new(
+        id: raster::Id,
+        filter_method: raster::FilterMethod,
+        opacity: f32,
+        bounds_width: f32,
+        bounds_height: f32,
+    ) -> Self {
+        Self {
+            id,
+            filter_method,
+            opacity: opacity.to_bits(),
+            bounds_width: bounds_width.to_bits(),
+            bounds_height: bounds_height.to_bits(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Cache {
-    entries: FxHashMap<raster::Id, Option<Entry>>,
-    hits: FxHashSet<raster::Id>,
+    images: FxHashMap<raster::Id, Arc<vello_cpu::Pixmap>>,
+    entries: FxHashMap<RenderKey, Option<Entry>>,
+    hits: FxHashSet<RenderKey>,
 }
 
 impl Cache {
-    pub fn allocate(
+    /// Load or retrieve the decoded pixmap for a handle, independently of
+    /// any rendering parameters. Used by `load` and `dimensions`.
+    pub fn load_pixmap(
         &mut self,
         handle: &raster::Handle,
     ) -> Result<Arc<vello_cpu::Pixmap>, raster::Error> {
         let id = handle.id();
 
-        if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
-            let image = match graphics::image::load(handle) {
-                Ok(image) => image,
-                Err(error) => {
-                    let _ = entry.insert(None);
-
-                    return Err(error);
-                }
-            };
-
-            if image.width() == 0 || image.height() == 0 {
-                return Err(raster::Error::Empty);
-            }
-
-            let mut buffer = vello_cpu::Pixmap::new(image.width() as u16, image.height() as u16);
-
-            for (i, pixel) in image.pixels().enumerate() {
-                let [r, g, b, a] = pixel.0;
-
-                let x = (i as u32 % image.width()) as u16;
-                let y = (i as u32 / image.width()) as u16;
-
-                let color = crate::into_color(Color::from_rgba8(r, g, b, f32::from(a) / 255.0))
-                    .premultiply()
-                    .to_rgba8();
-
-                buffer.set_pixel(x, y, color);
-            }
-
-            let _ = entry.insert(Some(Entry {
-                width: image.width(),
-                height: image.height(),
-                pixels: Arc::new(buffer),
-            }));
+        if let Some(pixmap) = self.images.get(&id) {
+            return Ok(Arc::clone(pixmap));
         }
 
-        let _ = self.hits.insert(id);
+        let image = graphics::image::load(handle)?;
 
-        Ok(self
-            .entries
-            .get(&id)
-            .unwrap()
-            .as_ref()
-            .map(|entry| entry.pixels.clone())
-            .expect("Image should be allocated"))
+        if image.width() == 0 || image.height() == 0 {
+            return Err(raster::Error::Empty);
+        }
+
+        let mut buffer = vello_cpu::Pixmap::new(image.width() as u16, image.height() as u16);
+
+        for (i, pixel) in image.pixels().enumerate() {
+            let [r, g, b, a] = pixel.0;
+
+            let x = (i as u32 % image.width()) as u16;
+            let y = (i as u32 / image.width()) as u16;
+
+            let color = crate::into_color(Color::from_rgba8(r, g, b, f32::from(a) / 255.0))
+                .premultiply()
+                .to_rgba8();
+
+            buffer.set_pixel(x, y, color);
+        }
+
+        let pixmap = Arc::new(buffer);
+        let _ = self.images.insert(id, Arc::clone(&pixmap));
+
+        Ok(pixmap)
+    }
+
+    /// Look up a cached pixmap for the given handle + render key.
+    ///
+    /// The render key binds the layout size, image identity, filter method,
+    /// and opacity to the same cache identity so that changes in any of
+    /// these parameters immediately invalidate the entry. The decoded
+    /// pixmap is cloned per key to give the renderer a distinct `Arc`
+    /// identity, preventing stale internally cached tiles from bleeding
+    /// through when display parameters change.
+    pub fn lookup(
+        &mut self,
+        handle: &raster::Handle,
+        render_key: RenderKey,
+    ) -> Result<Arc<vello_cpu::Pixmap>, raster::Error> {
+        let _ = self.hits.insert(render_key);
+
+        if let Some(Some(entry)) = self.entries.get(&render_key) {
+            return Ok(Arc::clone(&entry.pixmap));
+        }
+
+        // Try to reuse the decoded pixmap if we already have it
+        let pixmap = match self.load_pixmap(handle) {
+            Ok(pixmap) => pixmap,
+            Err(error) => {
+                let _ = self.entries.insert(render_key, None);
+                return Err(error);
+            }
+        };
+
+        // Clone the pixmap data so each render key gets a distinct identity.
+        // This ensures that changes in display size, filter method, or
+        // opacity produce a fresh `Arc<Pixmap>`, preventing the renderer
+        // from reusing internally cached tiles that are now stale.
+        let mut buffer = vello_cpu::Pixmap::new(pixmap.width(), pixmap.height());
+        buffer
+            .data_mut()
+            .copy_from_slice(pixmap.data());
+
+        let fresh = Arc::new(buffer);
+
+        let _ = self.entries.insert(render_key, Some(Entry {
+            pixmap: Arc::clone(&fresh),
+        }));
+
+        Ok(fresh)
     }
 
     fn trim(&mut self) {
-        self.entries.retain(|key, _| self.hits.contains(key));
+        self.entries.retain(|render_key, _| self.hits.contains(render_key));
         self.hits.clear();
+
+        // Clean up orphaned image pixmaps that are no longer referenced
+        // by any active render key.
+        let active_ids: FxHashSet<raster::Id> =
+            self.entries.keys().map(|k| k.id).collect();
+        self.images.retain(|id, _| active_ids.contains(id));
     }
 }
 
 #[derive(Debug)]
 struct Entry {
-    width: u32,
-    height: u32,
-    pixels: Arc<vello_cpu::Pixmap>,
+    pixmap: Arc<vello_cpu::Pixmap>,
 }

@@ -242,8 +242,16 @@ impl State {
                         continue;
                     }
 
+                    let render_key = crate::image::raster::RenderKey::new(
+                        image.handle.id(),
+                        image.filter_method,
+                        image.opacity,
+                        bounds.width,
+                        bounds.height,
+                    );
+
                     if let Some((atlas_entry, bind_group)) =
-                        cache.upload_raster(device, encoder, belt, &image.handle)
+                        cache.upload_raster(device, encoder, belt, &image.handle, &render_key)
                     {
                         match atlas.as_mut() {
                             None => {
